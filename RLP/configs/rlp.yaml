@@ -1,0 +1,59 @@
+hydra:
+  searchpath:
+    - file://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  train_files: /data1/shenglin.zeng/nvidia___nemotron-pretraining-specialized-v1
+  val_files: null
+  max_prompt_length: 8192
+  max_response_length: 4096
+  train_batch_size: 256
+  return_raw_chat: True
+  return_multi_modal_inputs: False
+  custom_cls:
+    path: "/data1/shenglin.zeng/verl-main/RLP/rlp_dataset.py"
+    name: RLHFDatasetWithTarget
+
+actor_rollout_ref:
+  actor:
+    fsdp_config:
+      model_dtype: bfloat16
+    # RLP uses pure min(ρA, clip(ρ)A) without the dual-clip lower bound.
+    # Setting clip_ratio_c to a huge value effectively disables it.
+    clip_ratio_c: 1e10
+    # RLP clip parameters (ε_l, ε_h); paper uses symmetric 0.2 by default.
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2
+  rollout:
+    n: 16
+  model:
+    path: "/data1/shenglin.zeng/Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+
+trainer:
+  val_before_train: False
+
+algorithm:
+  adv_estimator: rlp
+  norm_adv_by_std_in_grpo: True
+  rlp:
+    enable: True
+    ema_decay: 0.999
+    baseline_think_prefix: "<think>\n\n</think>\n\n"
+    normalize_adv_by_std: False
+    correction_factor: True
+    end_think_token: "</think>\n\n"
+
+# custom_reward_function:
+#   path: "/mnt/private_berlinni/liushaozhen/RPT/recipe/rpt/reward_fn_rpt.py"
+#   name: reward_fn
+
+# # configs related to ray
+# ray_kwargs:
+#   # configs related to ray initialization
+#   ray_init:
+#     # Number of CPUs for Ray. Use a fixed number instead of null when using SLURM.
+#     num_cpus: 64
