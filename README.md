@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.
@@ -308,3 +309,7 @@ Founded in 2023, ByteDance Seed Team is dedicated to crafting the industry's mos
 </div>
 
 We are HIRING! Send us an [email](mailto:the.verl.project@gmail.com) if you are interested in internship/FTE opportunities in RL for agents.
+=======
+# RLP-main
+A code for RLP(2510.01265)
+>>>>>>> b0c7b648290db8975c9e16af08ce7f6ae247dfdc

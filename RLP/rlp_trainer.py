@@ -353,7 +353,7 @@ class RayPPOTrainer:
                 self.processor,
                 max_samples=self.config.data.get("train_max_samples", -1),
             )
-        if val_dataset is None and self.config.data.val_files is not None:
+        if val_dataset is None:
             val_dataset = create_rl_dataset(
                 self.config.data.val_files,
                 self.config.data,
