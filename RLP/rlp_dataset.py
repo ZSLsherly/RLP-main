@@ -169,7 +169,9 @@ class RLHFDatasetWithTarget(RLHFDataset):
         row_dict["attention_mask"] = attention_mask[0]
         row_dict["position_ids"] = position_ids[0]
         ###################添加了################## add by ahsly
-        row_dict["question_ids"] = full_question_ids
+        # NOTE: question_ids removed from row_dict to save CPU memory.
+        # It was never used in the trainer and costs ~56KB per sample as
+        # a Python list in non_tensor_batch, amplified 16x by rollout.n.
         if target_token_id is not None:###这里target_id必定存在，不然RLP无法训练
             target_tensor = target_token_id.to(dtype=torch.long)
         else:
@@ -185,6 +187,30 @@ class RLHFDatasetWithTarget(RLHFDataset):
         row_dict["target"] = target_tensor
         row_dict["target_ids"] = target_ids
         row_dict["has_valid_target"] = target_token_id is not None
+        # Satisfy AgentLoop -> RewardLoop non_tensor_batch contract.
+        # reward_manager.naive expects:
+        #   - data_source
+        #   - reward_model.ground_truth
+        # For next-token RLP data, ground_truth uses the target token text.
+        metadata = row_dict.get("metadata", {})
+        if "data_source" not in row_dict or row_dict.get("data_source") is None:
+            inferred_source = None
+            if isinstance(metadata, dict):
+                inferred_source = (
+                    metadata.get("data_source")
+                    or metadata.get("source")
+                    or metadata.get("dataset")
+                    or metadata.get("task")
+                )
+            row_dict["data_source"] = inferred_source or self.config.get("data_source", "unknown")
+
+        target_text = self.tokenizer.decode(
+            [int(target_tensor.item())],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        if "reward_model" not in row_dict or row_dict.get("reward_model") is None:
+            row_dict["reward_model"] = {"ground_truth": target_text}
         ###################添加了################## add by ahsly
         
 
@@ -219,10 +245,21 @@ class RLHFDatasetWithTarget(RLHFDataset):
         interaction_kwargs = row_dict.get("extra_info", {}).get("interaction_kwargs", {})
         need_tools_kwargs = row_dict.get("extra_info", {}).get("need_tools_kwargs", self.need_tools_kwargs)
         if need_tools_kwargs and not tools_kwargs:
-            logger.warning("tools_kwargs is empty for index {}, data source: {}", index, row_dict["data_source"])
+            logger.warning(
+                "tools_kwargs is empty for index {}, data source: {}",
+                index,
+                row_dict.get("data_source", "unknown"),
+            )
         row_dict["index"] = index
         row_dict["tools_kwargs"] = tools_kwargs
         row_dict["interaction_kwargs"] = interaction_kwargs
+
+        # Clean up bulky fields that are no longer needed after prompt
+        # construction.  These survive into non_tensor_batch and get
+        # repeated rollout.n times (e.g. 16x), causing severe CPU OOM.
+        for _drop_key in ("text",):
+            row_dict.pop(_drop_key, None)
+
         return row_dict
 
     def random_get(self, num):

@@ -742,7 +742,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         ref_sd = ref_module.state_dict()
         actor_sd = actor_module.state_dict()
         for k in ref_sd:
-            ref_sd[k].copy_(actor_sd[k])
+            src = actor_sd[k]
+            if src.device != ref_sd[k].device:
+                src = src.to(ref_sd[k].device)
+            ref_sd[k].copy_(src)
         logger.info("RLP: EMA model initialised from actor weights.")
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -762,7 +765,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         ref_module = self.ref.engine.module
         with torch.no_grad():
             for ref_p, actor_p in zip(ref_module.parameters(), actor_module.parameters()):
-                ref_p.data.mul_(tau).add_(actor_p.data, alpha=(1.0 - tau))
+                # After update_weights the actor may have been offloaded to
+                # CPU while ref stays on GPU (or vice-versa).  Move actor_p
+                # to ref_p's device on-the-fly to avoid device mismatch.
+                actor_data = actor_p.data
+                if actor_data.device != ref_p.data.device:
+                    actor_data = actor_data.to(ref_p.data.device)
+                ref_p.data.mul_(tau).add_(actor_data, alpha=(1.0 - tau))
     ##########add by ashly##########
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)

@@ -354,11 +354,19 @@ class RayPPOTrainer:
                 max_samples=self.config.data.get("train_max_samples", -1),
             )
         if val_dataset is None:
-            val_dataset = create_rl_dataset(
-                self.config.data.val_files,
-                self.config.data,
-                self.tokenizer,
-                self.processor,
+            # Validation data (e.g. GSM8K) uses a different schema than
+            # the training data, so always use the base RLHFDataset class
+            # instead of the custom_cls (RLHFDatasetWithTarget).
+            from verl.utils.dataset.rl_dataset import RLHFDataset as _BaseRLDataset
+
+            val_data_config = OmegaConf.to_container(self.config.data, resolve=True)
+            val_data_config.pop("custom_cls", None)
+            val_data_config = OmegaConf.create(val_data_config)
+            val_dataset = _BaseRLDataset(
+                data_files=self.config.data.val_files,
+                tokenizer=self.tokenizer,
+                processor=self.processor,
+                config=val_data_config,
                 max_samples=self.config.data.get("val_max_samples", -1),
             )
         self.train_dataset, self.val_dataset = train_dataset, val_dataset
@@ -542,6 +550,7 @@ class RayPPOTrainer:
     def _validate(self, merged: bool = False):
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        rlp_enabled = self.config.algorithm.get("rlp", {}).get("enable", False)
 
         # Lists to collect samples for the table
         sample_inputs = []
@@ -585,7 +594,7 @@ class RayPPOTrainer:
             test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
             test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
 
-            if self.use_rm and "rm_scores" not in test_output_gen_batch_padded.batch.keys():
+            if self.use_rm and (not rlp_enabled) and "rm_scores" not in test_output_gen_batch_padded.batch.keys():
                 # for colocate reward models, we need to sleep rollout model
                 # to spare GPU memory for reward model
                 self.checkpoint_manager.sleep_replicas()
@@ -616,7 +625,14 @@ class RayPPOTrainer:
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
 
             # evaluate using reward_function
-            reward_tensor, reward_extra_info = extract_reward(test_batch)
+            if "rm_scores" in test_batch.batch:
+                reward_tensor, reward_extra_info = extract_reward(test_batch)
+            elif rlp_enabled:
+                # RLP has no external reward model; use zero placeholder
+                reward_tensor = torch.zeros_like(test_batch.batch["response_mask"], dtype=torch.float32)
+                reward_extra_info = {}
+            else:
+                reward_tensor, reward_extra_info = extract_reward(test_batch)
 
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
@@ -882,7 +898,14 @@ class RayPPOTrainer:
         # infrastructure overview: https://verl.readthedocs.io/en/latest/advance/reward_loop.html#architecture-design
         # agent_reward_loop: streaming reward computation with actor rollout
         # two conditions satisfied: (1) no reward model, or (2) reward model with extra resource pool
-        enable_agent_reward_loop = not self.use_rm or self.config.reward.reward_model.enable_resource_pool
+        # RLP computes its own information-gain reward (S_pred - S_EMA) in the
+        # trainer loop, so it must NOT stream reward computation inside AgentLoop.
+        rlp_cfg = self.config.algorithm.get("rlp", {})
+        rlp_enabled = rlp_cfg.get("enable", False)
+        if rlp_enabled:
+            enable_agent_reward_loop = False
+        else:
+            enable_agent_reward_loop = not self.use_rm or self.config.reward.reward_model.enable_resource_pool
 
         # if enable_agent_reward_loop, we directly pass reward_loop_workers to agent loop manager
         # to stream reward computation with actor rollout
@@ -1197,8 +1220,109 @@ class RayPPOTrainer:
         log_probs = tu.get(output, "log_probs")
         log_probs = no_padding_2_padding(log_probs, ext_td)  # [B, resp_len]
         ext_resp_mask = ext_dict["response_mask"]
-        s_pred = extract_last_response_logprob(log_probs, ext_resp_mask)
+        s_pred = extract_last_response_logprob(log_probs, ext_resp_mask).detach()
         return s_pred
+
+    def _compute_old_log_prob_and_s_pred(
+        self, batch: DataProto, cot_mask: torch.Tensor,
+    ) -> tuple[DataProto, float, torch.Tensor]:
+        """Compute old_log_prob AND s_pred in a single actor forward pass.
+
+        Instead of calling compute_log_prob twice (once for old_log_prob on the
+        original batch, once for s_pred on the extended/truncated batch), this
+        method concatenates both batches along dim-0 and runs ONE forward pass,
+        then splits the results.  This saves ~88s per training step.
+
+        Args:
+            batch: The training batch (with original response_mask, NOT cot_mask).
+            cot_mask: [B, resp_len] CoT-only mask from compute_cot_response_mask.
+
+        Returns:
+            old_log_prob: DataProto containing old_log_probs (and optionally
+                entropys / routed_experts) for the original batch.
+            old_log_prob_mfu: MFU metric from the forward pass.
+            s_pred: [B] tensor of S_pred = log p_θ(x_t | prompt + CoT).
+        """
+        B = batch.batch["input_ids"].shape[0]
+
+        # --- Build s_pred batch (using cot_mask) ---
+        # Temporarily swap response_mask to cot_mask for build_s_pred_batch,
+        # which uses response_mask to determine CoT boundaries.
+        orig_response_mask = batch.batch["response_mask"]
+        target_ids = batch.batch["target"]  # [B]
+        s_pred_input_dict = {k: batch.batch[k] for k in ("input_ids", "prompts", "responses",
+                                                          "attention_mask", "position_ids")}
+        s_pred_input_dict["response_mask"] = cot_mask
+        ext_dict = build_s_pred_batch(s_pred_input_dict, target_ids)
+        ext_resp_mask = ext_dict["response_mask"]  # save for later extraction
+
+        if self.use_legacy_worker_impl == "disable":
+            # --- New-style path: TensorDict + nested tensors ---
+            # Build combined padded tensors [2B, ...]
+            combined_dict = {}
+            for key in ("input_ids", "prompts", "responses", "attention_mask",
+                        "response_mask", "position_ids"):
+                combined_dict[key] = torch.cat(
+                    [batch.batch[key], ext_dict[key]], dim=0
+                )
+
+            combined_td = TensorDict(combined_dict, batch_size=[2 * B])
+            # Inject scalar meta_info (temperature, pad_token_id, …) BEFORE
+            # left_right_2_no_padding, because that converts the TD to a lazy
+            # nested representation whose batch size cannot be modified.
+            # Only carry over scalar (non-list/non-array) entries — list entries
+            # like global_token_num have length B and would mismatch 2B.
+            scalar_meta = {k: v for k, v in batch.meta_info.items()
+                          if not isinstance(v, (list, tuple))}
+            tu.assign_non_tensor(combined_td, calculate_entropy=True, compute_loss=False,
+                                **scalar_meta)
+            combined_td = left_right_2_no_padding(combined_td)
+
+            output = self.actor_rollout_wg.compute_log_prob(combined_td)
+
+            # Gather outputs
+            entropy_all = tu.get(output, "entropy")
+            log_probs_all = tu.get(output, "log_probs")
+            routed_experts_all = tu.get(output, "routed_experts")
+            old_log_prob_mfu = tu.get(output, "metrics").get("mfu", 0)
+
+            # Convert back to padded and split
+            log_probs_padded = no_padding_2_padding(log_probs_all, combined_td)  # [2B, resp_len]
+            entropy_padded = no_padding_2_padding(entropy_all, combined_td)      # [2B, resp_len]
+
+            # First B = old_log_prob, last B = s_pred
+            old_log_probs = log_probs_padded[:B]
+            old_entropys = entropy_padded[:B]
+            s_pred_log_probs = log_probs_padded[B:]
+
+            # Build old_log_prob DataProto
+            old_dict = {"old_log_probs": old_log_probs.float(), "entropys": old_entropys.float()}
+            if routed_experts_all is not None:
+                re_padded = no_padding_2_padding(routed_experts_all, combined_td)
+                old_dict["routed_experts"] = re_padded[:B]
+            old_log_prob = DataProto.from_tensordict(tu.get_tensordict(old_dict))
+
+            # Extract s_pred scalar per sample
+            s_pred = extract_last_response_logprob(s_pred_log_probs, ext_resp_mask).detach()
+        else:
+            # --- Legacy path: DataProto-based ---
+            ext_batch = DataProto(
+                batch=TensorDict(ext_dict, batch_size=[B]),
+                meta_info=batch.meta_info.copy(),
+            )
+            combined = DataProto.concat([batch, ext_batch])
+            combined_output = self.actor_rollout_wg.compute_log_prob(combined)
+            old_log_prob_mfu = 0
+
+            # Split: combined_output.batch has keys old_log_probs, entropys
+            old_log_prob = combined_output[:B]
+            s_pred_output = combined_output[B:]
+            s_pred_log_probs = s_pred_output.batch.get(
+                "old_log_probs", s_pred_output.batch.get("log_probs")
+            )
+            s_pred = extract_last_response_logprob(s_pred_log_probs, ext_resp_mask).detach()
+
+        return old_log_prob, old_log_prob_mfu, s_pred
 
     def _compute_rlp_s_ema(self, batch: DataProto, empty_cot_ids: list[int]) -> torch.Tensor:
         """Compute S_EMA = log p_ϕ(x_t | prompt + empty_cot) per sample.
@@ -1231,7 +1355,7 @@ class RayPPOTrainer:
         log_probs = tu.get(output, "log_probs")
         log_probs = no_padding_2_padding(log_probs, ema_td)  # [B, C+1]
         ema_resp_mask = ema_dict["response_mask"]
-        s_ema = extract_last_response_logprob(log_probs, ema_resp_mask)
+        s_ema = extract_last_response_logprob(log_probs, ema_resp_mask).detach()
         return s_ema
     ##########add by ashly — RLP helpers##########
 
@@ -1512,6 +1636,13 @@ class RayPPOTrainer:
                     # repeat to align with repeated responses in rollout
                     # 将原始 batch 与 rollout 结果在重复维度上对齐后合并，形成训练主 batch。
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                    # RLHFDatasetWithTarget produces prompt-only tensor keys
+                    # (input_ids, attention_mask, position_ids) that conflict
+                    # with the AgentLoop output which concatenates prompt+response.
+                    # Drop the dataset versions so union() picks up the rollout ones.
+                    for _overlap_key in list(batch.batch.keys()):
+                        if _overlap_key in gen_batch_output.batch.keys():
+                            del batch.batch[_overlap_key]
                     batch = batch.union(gen_batch_output)
                     if self._should_compute_teacher_colocate(batch):
                         # 按配置决定是否在同机协同计算 teacher 输出（用于蒸馏/辅助信号）。
@@ -1536,14 +1667,15 @@ class RayPPOTrainer:
                     # get images_seqlens
                     # 多模态场景下额外收集图像 token 长度，便于后续监控/分析。
                     images_seqlens_all = []
-                    for multi_modal_input in batch.non_tensor_batch["multi_modal_inputs"]:
-                        if "image_grid_thw" not in multi_modal_input.keys():
-                            continue
-                        images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
+                    if "multi_modal_inputs" in batch.non_tensor_batch:
+                        for multi_modal_input in batch.non_tensor_batch["multi_modal_inputs"]:
+                            if "image_grid_thw" not in multi_modal_input.keys():
+                                continue
+                            images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
                     batch.meta_info["images_seqlens"] = images_seqlens_all
                     with marked_timer("reward", timing_raw, color="yellow"):
                         # compute reward model score
-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
+                        if self.use_rm and (not rlp_enabled) and "rm_scores" not in batch.batch.keys():
                             batch_reward = self._compute_reward_colocate(batch)
                             batch = batch.union(batch_reward)
 
@@ -1566,6 +1698,26 @@ class RayPPOTrainer:
                     # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
                     # rollout_correction 用于处理策略漂移带来的离策略问题。
+                    ##########add by ashly — RLP: compute cot_mask early for fused forward##########
+                    # When RLP is enabled we compute cot_mask BEFORE old_log_prob
+                    # so that s_pred can be fused into the same actor forward pass
+                    # (saving ~88s per step).  cot_mask is NOT applied to
+                    # response_mask yet — old_log_prob needs the full mask for
+                    # entropy aggregation.
+                    rlp_cot_mask = None
+                    rlp_s_pred = None
+                    if rlp_enabled:
+                        assert "target" in batch.batch, (
+                            "RLP is enabled but batch is missing 'target'. "
+                            "Please ensure the dataset/collate pipeline provides target token ids."
+                        )
+                        rlp_cot_mask = compute_cot_response_mask(
+                            batch.batch["responses"],
+                            batch.batch["response_mask"],
+                            rlp_end_think_ids,
+                        )
+                    ##########add by ashly — RLP: compute cot_mask early for fused forward##########
+
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
@@ -1576,10 +1728,24 @@ class RayPPOTrainer:
                             rollout_corr_config=rollout_corr_config,
                             policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
                         )
+                        # Bypass mode skips the fused forward, so compute s_pred
+                        # separately if RLP is enabled.
+                        if rlp_enabled:
+                            batch.batch["response_mask"] = rlp_cot_mask
+                            rlp_s_pred = self._compute_rlp_s_pred(batch)
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            # 重新计算 old_log_probs 与熵，作为 PPO 更新的固定锚点与监控指标来源。
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                            ##########add by ashly — RLP: fused old_log_prob + s_pred##########
+                            if rlp_enabled:
+                                # Fused forward: compute old_log_prob AND s_pred
+                                # in ONE actor forward pass (2B samples).
+                                old_log_prob, old_log_prob_mfu, rlp_s_pred = (
+                                    self._compute_old_log_prob_and_s_pred(batch, rlp_cot_mask)
+                                )
+                            else:
+                                # 重新计算 old_log_probs 与熵，作为 PPO 更新的固定锚点与监控指标来源。
+                                old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                            ##########add by ashly — RLP: fused old_log_prob + s_pred##########
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             actor_config = self.config.actor_rollout_ref.actor
@@ -1635,40 +1801,26 @@ class RayPPOTrainer:
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
 
-                        ##########add by ashly — RLP reward (before KL branch)##########
+                        ##########add by ashly — RLP reward (s_pred already computed above)##########
                         # RLP replaces token_level_scores with information-gain
                         # rewards.  By overwriting *scores* (not rewards), the
                         # downstream KL-in-reward branch still works correctly.
                         if rlp_enabled:
-                            assert "target" in batch.batch, (
-                                "RLP is enabled but batch is missing 'target'. "
-                                "Please ensure the dataset/collate pipeline provides target token ids."
-                            )
                             with marked_timer("rlp_reward", timing_raw, color="magenta"):
-                                # 5. Truncate response_mask to CoT-only.
-                                # RLP policy loss is only over thought tokens
-                                # c_t (before and including </think>\n\n).
-                                # Answer tokens must NOT contribute gradients.
-                                # We compute this BEFORE reward placement so the
-                                # reward lands on the last *CoT* token (not last
-                                # answer token), ensuring advantage computation
-                                # picks it up correctly.
-                                cot_mask = compute_cot_response_mask(
-                                    batch.batch["responses"],
-                                    batch.batch["response_mask"],
-                                    rlp_end_think_ids,
-                                )
-                                batch.batch["response_mask"] = cot_mask
-                                # 1. S_pred: log p_θ(x_t | prompt + response)
-                                s_pred = self._compute_rlp_s_pred(batch)
+                                # 1. Apply CoT mask (computed before old_log_prob).
+                                batch.batch["response_mask"] = rlp_cot_mask
 
-                                # 2. S_EMA: log p_ϕ(x_t | prompt + empty_cot)
+                                # 2. s_pred was already computed in the fused
+                                #    old_log_prob forward pass above.
+                                s_pred = rlp_s_pred
+
+                                # 3. S_EMA: log p_ϕ(x_t | prompt + empty_cot)
                                 s_ema = self._compute_rlp_s_ema(batch, rlp_empty_cot_ids)
 
-                                # 3. RLP information-gain reward: r = S_pred - S_EMA
+                                # 4. RLP information-gain reward: r = S_pred - S_EMA
                                 rlp_outcome_reward = s_pred - s_ema  # [B]
 
-                                # 4. Mask out invalid targets (has_valid_target == False
+                                # 5. Mask out invalid targets (has_valid_target == False
                                 #    uses a dummy id; zero their reward so they
                                 #    do not pollute group advantage estimation).
                                 #    Use has_valid_target from dataset — works even
@@ -1680,21 +1832,19 @@ class RayPPOTrainer:
                                     )
                                     rlp_outcome_reward = rlp_outcome_reward * valid_target.float()
 
-                                
-
                                 # 6. Place outcome reward on last valid CoT token.
                                 # NOTE: RLP does NOT clip the reward.  Clipping
                                 # only applies to the importance ratio ρ inside
                                 # the PPO surrogate (handled by verl's
                                 # compute_policy_loss_vanilla / clip_ratio).
                                 rlp_token_rewards = place_outcome_reward_on_last_token(
-                                    rlp_outcome_reward, cot_mask
+                                    rlp_outcome_reward, rlp_cot_mask
                                 )
                                 # Overwrite *scores* so KL-in-reward still applies on top
                                 batch.batch["token_level_scores"] = rlp_token_rewards
 
                                 # 7. Log RLP metrics
-                                cot_frac = cot_mask.sum().float() / batch.batch["responses"].numel()
+                                cot_frac = rlp_cot_mask.sum().float() / batch.batch["responses"].numel()
                                 metrics.update({
                                     "rlp/s_pred_mean": s_pred.mean().item(),
                                     "rlp/s_ema_mean": s_ema.mean().item(),
@@ -1702,7 +1852,7 @@ class RayPPOTrainer:
                                     "rlp/info_gain_std": rlp_outcome_reward.std().item(),
                                     "rlp/cot_mask_frac": cot_frac.item(),
                                 })
-                        ##########add by ashly — RLP reward (before KL branch)##########
+                        ##########add by ashly — RLP reward (s_pred already computed above)##########
 
                         # compute rewards. apply_kl_penalty if available
                         if self.config.algorithm.use_kl_in_reward:

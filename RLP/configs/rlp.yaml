@@ -9,8 +9,8 @@ defaults:
 data:
   train_files: /data1/shenglin.zeng/nvidia___nemotron-pretraining-specialized-v1
   val_files: null
-  max_prompt_length: 8192
-  max_response_length: 4096
+  max_prompt_length: 3072
+  max_response_length: 2048
   train_batch_size: 256
   return_raw_chat: True
   return_multi_modal_inputs: False
@@ -19,6 +19,9 @@ data:
     name: RLHFDatasetWithTarget
 
 actor_rollout_ref:
+  ref:
+    fsdp_config:
+      model_dtype: bfloat16
   actor:
     fsdp_config:
       model_dtype: bfloat16
@@ -29,12 +32,14 @@ actor_rollout_ref:
     clip_ratio_low: 0.2
     clip_ratio_high: 0.2
   rollout:
-    n: 16
+    n: 8
   model:
     path: "/data1/shenglin.zeng/Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 
 trainer:
   val_before_train: False
+  test_freq: -1
+  logger: ["console"]
 
 algorithm:
   adv_estimator: rlp

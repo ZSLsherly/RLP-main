@@ -53,6 +53,16 @@ class RewardManagerBase(ABC):
             return
         cls._class_initialized = True
 
+    def _get_data_source(self, data_item, default: str = "unknown") -> str:
+        data_source = data_item.non_tensor_batch.get("data_source")
+        if data_source is None:
+            extra_info = data_item.non_tensor_batch.get("extra_info", {})
+            if isinstance(extra_info, dict):
+                data_source = extra_info.get("data_source")
+        if data_source is None:
+            data_source = self.config.get("data_source", default)
+        return data_source
+
     @abstractmethod
     async def run_single(self, data: DataProto):
         raise NotImplementedError

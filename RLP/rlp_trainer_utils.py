@@ -71,27 +71,27 @@ def build_s_pred_batch(batch_dict: dict, target_token_ids: torch.Tensor) -> dict
     # Per-sample CoT lengths
     cot_lens = response_mask.sum(dim=-1).long()  # [B]
 
-    # For each sample, place x_t at position cot_len (right after last CoT
-    # token), zero out everything beyond, and build a contiguous mask:
-    #   response_mask = [1]*cot_len + [1 for x_t] + [0]*rest
-    # This keeps the mask contiguous so extract_last_response_logprob works.
-    ext_response_mask = torch.zeros(B, resp_len, dtype=response_mask.dtype, device=device)
-    for b in range(B):
-        cl = cot_lens[b].item()
-        # responses[b, :cl] already contains CoT tokens (unchanged)
-        if cl < resp_len:
-            # Place x_t at the position right after CoT
-            responses[b, cl] = target_token_ids[b]
-            ext_response_mask[b, :cl + 1] = 1
-            # Zero out everything after x_t
-            if cl + 1 < resp_len:
-                responses[b, cl + 1:] = 0
-        else:
-            # CoT fills the entire response; no room for x_t in-place.
-            # Replace the last CoT token with x_t (best-effort;
-            # the last CoT token's log-prob is lost but x_t is placed).
-            responses[b, cl - 1] = target_token_ids[b]
-            ext_response_mask[b, :cl] = 1
+    # Vectorised: place x_t at position cot_len (right after last CoT token),
+    # zero out everything beyond, and build a contiguous mask.
+    pos_idx = torch.arange(resp_len, device=device).unsqueeze(0)  # [1, resp_len]
+
+    # Case 1 (normal): cot_len < resp_len — place x_t at cot_len, mask = [1]*(cot_len+1)
+    # Case 2 (full):   cot_len == resp_len — replace last token with x_t, mask = [1]*cot_len
+    full = cot_lens >= resp_len  # [B]
+    # Target placement position: cot_len for normal, cot_len-1 for full
+    place_pos = torch.where(full, cot_lens - 1, cot_lens)  # [B]
+    # Scatter x_t into responses at place_pos
+    responses.scatter_(1, place_pos.unsqueeze(1), target_token_ids.unsqueeze(1))
+    # Zero out everything after x_t (positions > place_pos for normal, >= cot_len for full)
+    # For normal case: zero positions > cot_len; for full case: nothing extra to zero
+    zero_start = torch.where(full, cot_lens, cot_lens + 1)  # [B]
+    zero_mask = pos_idx >= zero_start.unsqueeze(1)  # [B, resp_len]
+    responses[zero_mask] = 0
+
+    # Build ext_response_mask: 1 for positions < end, 0 otherwise
+    # end = cot_len + 1 for normal, cot_len for full
+    mask_end = torch.where(full, cot_lens, cot_lens + 1)  # [B]
+    ext_response_mask = (pos_idx < mask_end.unsqueeze(1)).to(response_mask.dtype)
 
     # Rebuild input_ids response portion and attention_mask to match
     input_ids[:, prompt_len:prompt_len + resp_len] = responses
@@ -200,21 +200,37 @@ def compute_cot_response_mask(
     if marker_len == 0:
         return response_mask.clone()
 
+    # Vectorised subsequence search using equality counting.
+    # For each position t we check whether responses[:, t:t+marker_len]
+    # matches the marker exactly.  This is equivalent to counting how many
+    # of the marker_len tokens match and checking count == marker_len.
     marker = torch.tensor(end_think_ids, dtype=responses.dtype, device=responses.device)
-    cot_mask = response_mask.clone()
 
-    for b in range(B):
-        # Scan for the first occurrence of the marker subsequence
-        found = False
-        for t in range(T - marker_len + 1):
-            if torch.equal(responses[b, t : t + marker_len], marker):
-                # Zero out everything after the marker
-                end_pos = t + marker_len  # first position AFTER the marker
-                if end_pos < T:
-                    cot_mask[b, end_pos:] = 0
-                found = True
-                break
-        # If marker not found, keep original mask (all response is CoT)
+    if T < marker_len:
+        return response_mask.clone()
+
+    # match_counts[b, t] = number of matching tokens at position t
+    # We use a sliding window with unfold.
+    windows = responses.unfold(dimension=1, size=marker_len, step=1)  # [B, T-M+1, M]
+    match_counts = (windows == marker.unsqueeze(0).unsqueeze(0)).sum(dim=-1)  # [B, T-M+1]
+    full_match = match_counts == marker_len  # [B, T-M+1]
+
+    # Find the first match position per sample.
+    # For samples without a match, first_pos stays at T (no truncation).
+    # argmax on a bool tensor returns the index of the first True; when no
+    # True exists (all False) it returns 0, so we need the has_match guard.
+    has_match = full_match.any(dim=1)  # [B]
+    first_match_pos = full_match.to(torch.int32).argmax(dim=1)  # [B]
+
+    # end_pos = first_match_pos + marker_len (first position AFTER the marker)
+    # For samples without a match, use T so nothing is zeroed out.
+    end_pos = torch.where(has_match, first_match_pos + marker_len, torch.tensor(T, device=responses.device))  # [B]
+
+    # Build the mask: keep positions < end_pos, zero out the rest.
+    pos_idx = torch.arange(T, device=responses.device).unsqueeze(0)  # [1, T]
+    cot_mask = response_mask.clone()
+    cot_mask[pos_idx >= end_pos.unsqueeze(1)] = 0
+
     return cot_mask
 
 
